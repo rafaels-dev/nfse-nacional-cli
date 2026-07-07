@@ -1,0 +1,9 @@
+.env
+*.pfx
+__pycache__/
+*.pyc
+.venv/
+nsu_cache.json
+xml_store/
+debug/
+.claude/settings.local.json
