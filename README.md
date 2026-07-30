@@ -9,12 +9,16 @@ Baixe em lote os PDFs (DANFSe) e XMLs das suas NFS-e emitidas pelo [Emissor Naci
 O Ambiente de Dados Nacional (ADN) do NFS-e expõe um feed de distribuição (`/DFe/{NSU}`) que devolve, em lotes sequenciais, todos os documentos fiscais emitidos por/para o contribuinte dono do certificado — já incluindo o XML completo de cada nota. O `nfse-nacional-cli`:
 
 1. Autentica na API via **mTLS** usando seu certificado digital **A1** (`.pfx`).
-2. Percorre o feed `/DFe/{NSU}` a partir de onde parou da última vez (cache local), acumulando todos os documentos já emitidos.
-3. Filtra apenas as notas em que **sua empresa é a prestadora** (pelo CNPJ do emitente no XML), ignorando notas emitidas por terceiros para você.
+2. Percorre o feed `/DFe/{NSU}` a partir de onde parou da última vez (cache local), acumulando todos os documentos já emitidos ou recebidos.
+3. Separa as notas em dois grupos, pelo CNPJ do emitente/tomador no XML:
+   - **Saída** (receita): notas em que **sua empresa é a prestadora**. Sempre processadas.
+   - **Entrada** (despesa): notas em que **sua empresa é a tomadora** (fornecedores que emitiram nota pra você). Só processadas se `NFSE_OUTPUT_ENTRADA_DIR` estiver configurado no `.env`.
 4. Filtra pelo mês/ano pedido.
 5. Baixa o PDF (DANFSe) de cada nota e salva XML + PDF já nomeados e organizados em pastas.
 
 ### Padrão de nome de arquivo
+
+Saída (receita):
 
 ```
 <número da NF> - NF - <cliente/tomador> - <chave de acesso>.<pdf|xml>
@@ -26,6 +30,18 @@ Exemplo:
 35 - NF - EMPRESA EXEMPLO LTDA - 12345678000000000000000000000000000000000000000000.pdf
 ```
 
+Entrada (despesa):
+
+```
+<data de emissão, AAAA-MM-DD> - <fornecedor/prestador>.<pdf|xml>
+```
+
+Exemplo:
+
+```
+2026-05-01 - Salvy.pdf
+```
+
 ### Estrutura de pastas de saída
 
 ```
@@ -34,6 +50,16 @@ Exemplo:
     07 - Julho/
       35 - NF - ... .pdf
       35 - NF - ... .xml
+```
+
+### Estrutura de pastas de entrada
+
+```
+<NFSE_OUTPUT_ENTRADA_DIR>/
+  2026/
+    07-Julho/
+      2026-07-01 - Salvy.pdf
+      2026-07-01 - Salvy.xml
 ```
 
 ## Requisitos
@@ -63,7 +89,10 @@ NFSE_CERT_PATH=C:\caminho\para\seu\certificado.pfx
 NFSE_CERT_PASSWORD=sua_senha_aqui
 NFSE_CNPJ_PRESTADOR=00000000000000
 NFSE_OUTPUT_BASE_DIR=C:\caminho\para\Notas Fiscais
+NFSE_OUTPUT_ENTRADA_DIR=C:\caminho\para\Notas Fiscais Entrada
 ```
+
+`NFSE_OUTPUT_ENTRADA_DIR` é opcional — se não for definida, o script baixa só as notas de saída (receita), como antes.
 
 **Nunca commite o `.env` nem o `.pfx`** — o `.gitignore` já os exclui por padrão, mas confira antes de publicar um fork ou variação.
 

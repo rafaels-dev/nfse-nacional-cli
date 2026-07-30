@@ -11,7 +11,10 @@ Uso:
 Configuração via .env (veja .env.example):
     NFSE_CERT_PATH          caminho do certificado .pfx
     NFSE_CERT_PASSWORD      senha do certificado
-    NFSE_OUTPUT_BASE_DIR    pasta base onde salvar as notas
+    NFSE_CNPJ_PRESTADOR     CNPJ da própria empresa (só dígitos)
+    NFSE_OUTPUT_BASE_DIR    pasta base onde salvar as notas de saída (receita)
+    NFSE_OUTPUT_ENTRADA_DIR pasta base onde salvar as notas de entrada (despesa) — opcional;
+                            se ausente, notas de entrada não são baixadas
 
 Como funciona:
     O feed /DFe/{NSU} da ADN devolve, em lotes, todos os documentos emitidos
@@ -59,6 +62,9 @@ NUMERO_TAGS = ["nNFSe"]
 # Caminhos específicos (não apenas nome da tag) para não confundir emitente com tomador.
 CNPJ_PRESTADOR_XPATH = './/*[local-name()="emit"]/*[local-name()="CNPJ"]'
 NOME_TOMADOR_XPATH = './/*[local-name()="toma"]/*[local-name()="xNome"]'
+# Lado tomador (usado para notas ONDE A EMPRESA É QUEM RECEBE, ou seja, despesas).
+CNPJ_TOMADOR_XPATH = './/*[local-name()="toma"]/*[local-name()="CNPJ"]'
+NOME_PRESTADOR_XPATH = './/*[local-name()="emit"]/*[local-name()="xNome"]'
 
 
 def log(msg):
@@ -70,6 +76,7 @@ def carregar_ambiente():
     cert_path = os.environ.get("NFSE_CERT_PATH")
     cert_password = os.environ.get("NFSE_CERT_PASSWORD")
     output_base = os.environ.get("NFSE_OUTPUT_BASE_DIR")
+    output_entrada = os.environ.get("NFSE_OUTPUT_ENTRADA_DIR")  # opcional
     cnpj_prestador = os.environ.get("NFSE_CNPJ_PRESTADOR")
     faltando = [
         nome for nome, val in [
@@ -86,7 +93,7 @@ def carregar_ambiente():
         log(f"Erro: certificado não encontrado em: {cert_path}")
         sys.exit(1)
     cnpj_prestador = re.sub(r"\D", "", cnpj_prestador)
-    return cert_path, cert_password, output_base, cnpj_prestador
+    return cert_path, cert_password, output_base, output_entrada, cnpj_prestador
 
 
 def criar_sessao_mtls(cert_path, cert_password):
@@ -169,6 +176,8 @@ def extrair_metadados_xml(xml_bytes):
         "numero": obter_texto_xpath(root, NUMERO_TAGS),
         "tomador": obter_texto_xpath_expr(root, NOME_TOMADOR_XPATH),
         "cnpj_prestador": obter_texto_xpath_expr(root, CNPJ_PRESTADOR_XPATH),
+        "prestador": obter_texto_xpath_expr(root, NOME_PRESTADOR_XPATH),
+        "cnpj_tomador": obter_texto_xpath_expr(root, CNPJ_TOMADOR_XPATH),
     }
 
 
@@ -261,6 +270,58 @@ def data_pertence_ao_periodo(data_texto, mes, ano):
     return ano_doc == ano and mes_doc == mes
 
 
+def extrair_data_iso(data_texto):
+    """Extrai só a parte YYYY-MM-DD de um campo de data/data-hora do XML."""
+    if not data_texto:
+        return None
+    m = re.match(r"(\d{4}-\d{2}-\d{2})", data_texto)
+    return m.group(1) if m else None
+
+
+def processar_notas_entrada(session, cache, output_entrada, cnpj_empresa, mes, ano):
+    """Salva as notas em que a empresa é TOMADORA (despesa/nota de fornecedor).
+    Segue a convenção de pasta/nome já usada manualmente (ex.: OneDrive):
+      <output_entrada>/<ano>/<NN-Mes>/<data ISO> - <fornecedor>.pdf
+    Diferente da pasta de saída (que usa "NN - Mes" com espaços), aqui usamos
+    "NN-Mes" sem espaços, para bater com a estrutura de pastas já existente."""
+    pasta_mes_nome = MESES_PT[mes].replace(" - ", "-")
+    pasta_mes = Path(output_entrada) / str(ano) / pasta_mes_nome
+    pasta_mes.mkdir(parents=True, exist_ok=True)
+
+    log(f"Verificando quais notas de ENTRADA pertencem a {mes:02d}/{ano}...")
+    baixadas = 0
+    for chave, info in cache["documentos"].items():
+        if info.get("cnpj_tomador") != cnpj_empresa:
+            continue
+        if info.get("cnpj_prestador") == cnpj_empresa:
+            continue  # nota emitida pela própria empresa para si mesma (não deveria ocorrer)
+        if not data_pertence_ao_periodo(info.get("data"), mes, ano):
+            continue
+
+        data_iso = extrair_data_iso(info.get("data")) or "SEMDATA"
+        fornecedor = sanitizar_nome_arquivo(info.get("prestador") or "FORNECEDOR_DESCONHECIDO")
+        nome_base = f"{data_iso} - {fornecedor}"
+
+        xml_path = pasta_mes / f"{nome_base}.xml"
+        pdf_path = pasta_mes / f"{nome_base}.pdf"
+
+        if not xml_path.is_file():
+            origem_xml = XML_STORE_DIR / f"{chave}.xml"
+            if origem_xml.is_file():
+                xml_path.write_bytes(origem_xml.read_bytes())
+                log(f"  XML salvo: {xml_path.name}")
+
+        if not pdf_path.is_file():
+            pdf_bytes = baixar_pdf(session, chave)
+            if pdf_bytes:
+                pdf_path.write_bytes(pdf_bytes)
+                log(f"  PDF salvo: {pdf_path.name}")
+
+        baixadas += 1
+
+    return baixadas
+
+
 def main():
     parser = argparse.ArgumentParser(description="Baixa NFS-e (PDF + XML) de um mês/ano.")
     parser.add_argument("--mes", type=int, required=True, choices=range(1, 13), metavar="1-12")
@@ -269,7 +330,7 @@ def main():
     parser.add_argument("--reset-cache", action="store_true", help="Ignora o cache e varre o feed de NSU desde o início.")
     args = parser.parse_args()
 
-    cert_path, cert_password, output_base, cnpj_prestador = carregar_ambiente()
+    cert_path, cert_password, output_base, output_entrada, cnpj_prestador = carregar_ambiente()
 
     log("Autenticando com certificado A1 (mTLS)...")
     session = criar_sessao_mtls(cert_path, cert_password)
@@ -311,8 +372,14 @@ def main():
 
         baixadas += 1
 
-    log(f"Concluído. {baixadas} nota(s) processada(s) para {args.mes:02d}/{args.ano}.")
+    log(f"Concluído. {baixadas} nota(s) de saída (receita) processada(s) para {args.mes:02d}/{args.ano}.")
     log(f"Pasta: {pasta_mes}")
+
+    if output_entrada:
+        baixadas_entrada = processar_notas_entrada(session, cache, output_entrada, cnpj_prestador, args.mes, args.ano)
+        log(f"Concluído. {baixadas_entrada} nota(s) de entrada (despesa) processada(s) para {args.mes:02d}/{args.ano}.")
+    else:
+        log("NFSE_OUTPUT_ENTRADA_DIR não configurado — pulando notas de entrada (despesa).")
 
 
 if __name__ == "__main__":
